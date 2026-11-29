@@ -379,10 +379,19 @@ function IndiaMapHotspots() {
                 <Geographies geography="/india-states-simplified.geojson">
                   {({ geographies }) => geographies.map((geo) => {
                     const name = featureStateName(geo);
-                    const row = stateByKey.get(canonicalMapName(name));
-                    const flagged = hotspotKeys.has(canonicalMapName(name));
-                    return <Geography key={geo.rsmKey || geo.id || name} geography={geo} onClick={() => setSelectedState(name)}
-                      style={{ default: { fill: fillForState(row), stroke: flagged ? '#c24155' : '#9aabba', strokeWidth: flagged ? 1.5 : 0.55, outline: 'none', cursor: 'pointer' }, hover: { fill: '#f0b44d', stroke: '#243746', strokeWidth: 1.1, outline: 'none', cursor: 'pointer' }, pressed: { fill: '#e3a13c', outline: 'none' } }} />;
+                    const key = canonicalMapName(name);
+                    const row = stateByKey.get(key);
+                    const flagged = hotspotKeys.has(key);
+                    return <Geography
+                      key={geo.rsmKey || geo.id || name}
+                      geography={geo}
+                      className="surveillance-state"
+                      fill={fillForState(row)}
+                      stroke={flagged ? '#c24155' : '#64748b'}
+                      strokeWidth={flagged ? 1.5 : 1}
+                      vectorEffect="non-scaling-stroke"
+                      onClick={() => setSelectedState(name)}
+                    />;
                   })}
                 </Geographies>
                 {mapMarkers.map((marker) => (
