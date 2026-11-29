@@ -90,20 +90,12 @@
 /* Dark, outbreak-style visualization inspired by the supplied reference. */
 .india-map-wrap {
   background: radial-gradient(ellipse at 51% 46%, #111925 0%, #070b11 58%, #030509 100%);
-  border-color: #202b38;
+  border-color: transparent;
   box-shadow: inset 0 0 38px rgba(40, 65, 88, .13);
   overflow: hidden;
 }
 .india-map-wrap svg { overflow: visible; }
-.surveillance-state { cursor: pointer; }
-@media (hover: hover) {
-  .surveillance-state:hover { fill: #f0b44d; }
-}
-.surveillance-state:active { fill: #e3a13c; }
-.official-india-map { border-color: transparent; }
-.official-india-map .surveillance-state { outline: none; }
-.official-india-map .surveillance-state:hover,
-.official-india-map .surveillance-state:active { fill: #000; }
+.surveillance-state { cursor: pointer; outline: none; }
 .map-legend { color: #c3ccd8; }
 .map-attribution { color: #8491a1; }
 .map-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
