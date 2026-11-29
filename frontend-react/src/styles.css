@@ -95,6 +95,11 @@
   overflow: hidden;
 }
 .india-map-wrap svg { overflow: visible; }
+.surveillance-state { cursor: pointer; }
+@media (hover: hover) {
+  .surveillance-state:hover { fill: #f0b44d; }
+}
+.surveillance-state:active { fill: #e3a13c; }
 .map-legend { color: #c3ccd8; }
 .map-attribution { color: #8491a1; }
 .map-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
