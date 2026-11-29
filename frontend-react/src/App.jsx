@@ -1080,6 +1080,41 @@ function CandidateReviewActions({ candidate, onRefresh }) {
   );
 }
 
+function StateOverview({ state, onBrowse }) {
+  const [official, setOfficial] = useState(null);
+  const [synthetic, setSynthetic] = useState(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const request = new AbortController();
+    const { signal } = request;
+    const params = new URLSearchParams({ state });
+    api(`/public/surveillance/summary?${params}`, { signal })
+      .then((result) => { if (!signal.aborted) setOfficial(result); })
+      .catch(() => { if (!signal.aborted) setFailed(true); });
+    params.set('source', 'synthetic');
+    params.set('page_size', '1');
+    api(`/public/surveillance?${params}`, { signal })
+      .then((result) => { if (!signal.aborted) setSynthetic(result.total); })
+      .catch(() => { if (!signal.aborted) setFailed(true); });
+    return () => request.abort();
+  }, [state]);
+
+  return <section className="panel" aria-label="Your state surveillance">
+    <div className="panel-heading"><div><h2>{state} surveillance</h2><p className="muted small">Based on the state in your profile</p></div></div>
+    {failed && <p role="status">Some state data could not be loaded.</p>}
+    <div className="metric-grid">
+      <MetricCard label="Official records" value={official?.total_records} accent="blue" glyph="▤" />
+      <MetricCard label="Reported cases" value={official?.total_cases} accent="teal" glyph="⌁" />
+      <MetricCard label="Synthetic records" value={synthetic} footnote="Simulated demonstration data" accent="violet" glyph="◇" />
+    </div>
+    <div className="filter-actions">
+      <button className="button button-outline" onClick={() => onBrowse('official')}>View state official records</button>
+      <button className="button button-outline" onClick={() => onBrowse('synthetic')}>View state synthetic records</button>
+    </div>
+  </section>;
+}
+
 function Dashboard({ onLogout }) {
   const [currentUser, setCurrentUser] = useState(null);
   const [profileLoaded, setProfileLoaded] = useState(false);
@@ -1356,6 +1391,16 @@ useEffect(() => {
   const pageCount = Math.max(1, Math.ceil(totalRecords / 30));
   const pageMeta = navItems.find((item) => item.id === page) || navItems[0];
   const canReviewReports = currentUser?.role === 'admin';
+  const profileState = currentUser?.role === 'user' ? currentUser.state?.trim() : '';
+  const overviewState = /^(a\.?\s*p\.?)$/i.test(profileState || '') ? 'Andhra Pradesh' : profileState;
+  const browseState = (source) => {
+    const stateFilters = { state: overviewState, district: '', disease: '', year: '' };
+    setFilters(stateFilters);
+    setAppliedFilters(stateFilters);
+    setSourceFilter(source);
+    setPageIndex(1);
+    setPage('history');
+  };
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -1460,7 +1505,8 @@ useEffect(() => {
     </div>
   )}
 
-      {page === 'overview' && <>
+      {page === 'overview' && profileLoaded && <>
+        {overviewState && <StateOverview key={overviewState} state={overviewState} onBrowse={browseState} />}
         <section className="hero-panel"><div className="hero-copy"><Badge tone="blue">IDSP DATA EXPLORER</Badge><h2>Evidence-led monitoring.<br /><em>Earlier signals.</em></h2><p>A shared workspace to inspect historical reports, investigate possible anomalies and demonstrate real-time alert delivery.</p><div className="hero-actions"><button className="button button-primary" onClick={() => setPage('history')}>Explore historical data <span>→</span></button><button className="button button-outline" onClick={() => setPage('anomalies')}>Open anomaly lab</button></div></div><div className="hero-visual"><div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="hero-core"><span>SK</span><small>MONITORING</small></div><div className="orbit-tag tag-one"><span className="status-dot" /> DATA</div><div className="orbit-tag tag-two">↗ SIGNALS</div><div className="orbit-tag tag-three">◉ INSIGHTS</div></div></section>
         <div className="section-heading"><div><span className="eyebrow">CURRENT DATASET</span><h2>At a glance</h2></div><span className="muted small">Values reflect records loaded into this installation</span></div>
         <section className="metric-grid">
