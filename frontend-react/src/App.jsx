@@ -8,8 +8,8 @@ const navItems = [
   { id: 'history', label: 'Historical data', glyph: '▤' },
   { id: 'signals', label: 'Global signals', glyph: '↗' },
   { id: 'india-reports', label: 'India reports', glyph: '▧' },
-  { id: 'report-review', label: 'Report review queue', glyph: '✓' },
-  { id: 'staged-data', label: 'Staged NCDC data', glyph: '▦' },
+  { id: 'report-review', label: 'Report review queue', glyph: '✓', adminOnly: true },
+  { id: 'staged-data', label: 'Staged NCDC data', glyph: '▦', adminOnly: true },
   { id: 'anomalies', label: 'Anomaly detection', glyph: '⌁' },
   { id: 'map', label: 'Map & hotspots', glyph: '⌖' },
   { id: 'assistant', label: 'Evidence assistant', glyph: '✦' },
@@ -35,6 +35,7 @@ async function api(path, options = {}) {
   };
 
   const response = await fetch(`${API_BASE}${path}`, {
+    cache: token && !isPublicAuth ? 'no-store' : 'default',
     ...fetchOptions,
     headers,
   });
@@ -42,7 +43,7 @@ async function api(path, options = {}) {
   const body = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    if (response.status === 401 && !isPublicAuth) {
+    if (response.status === 401 && !isPublicAuth && sessionStorage.getItem('sk_access_token') === token) {
       sessionStorage.removeItem('sk_access_token');
       window.dispatchEvent(new Event('sk-auth-expired'));
     }
@@ -1093,7 +1094,6 @@ function Dashboard({ onLogout }) {
   const [stateCoverage, setStateCoverage] = useState([]);
   const [coverageLoading, setCoverageLoading] = useState(false);
   const [coverageError, setCoverageError] = useState('');
-  const [locationFallback, setLocationFallback] = useState(false);
   const [pageIndex, setPageIndex] = useState(1);
   const [filters, setFilters] = useState({ state: '', district: '', disease: '', year: '' });
   const [appliedFilters, setAppliedFilters] = useState({ state: '', district: '', disease: '', year: '' });
@@ -1119,26 +1119,14 @@ function Dashboard({ onLogout }) {
   const loadProfile = async () => {
     try {
       const profile = await api('/auth/me');
-      console.log('Logged-in profile:', profile);
-
       if (!active) return;
 
       setCurrentUser(profile);
 
-      if (profile.role === 'user') {
-        const locationFilters = {
-          state: profile.state || '',
-          district: profile.district || '',
-          disease: '',
-          year: '',
-        };
-
-        setFilters(locationFilters);
-        setAppliedFilters(locationFilters);
-      }
     } catch (err) {
       if (active) {
         setError(`Could not load account profile: ${err.message}`);
+        setLoading(false);
       }
     } finally {
       if (active) setProfileLoaded(true);
@@ -1162,32 +1150,10 @@ function Dashboard({ onLogout }) {
     return p;
   }, [appliedFilters]);
 
-  const refreshSummary = useCallback(async () => {
-  const params = new URLSearchParams(filterParams);
-
-  let result = await api(
-    `/public/surveillance/summary${params.toString() ? `?${params.toString()}` : ''}`
-  );
-
-  const shouldFallback =
-    currentUser?.role === 'user' &&
-    appliedFilters.state === currentUser.state &&
-    appliedFilters.district === currentUser.district &&
-    Boolean(appliedFilters.district) &&
-    Number(result.total_records || 0) === 0;
-
-  if (shouldFallback) {
-    params.delete('district');
-
-    result = await api(`/public/surveillance/summary?${params.toString()}`);
-
-    setLocationFallback(Number(result.total_records || 0) > 0);
-  } else {
-    setLocationFallback(false);
-  }
-
-  setSummary(result);
-}, [filterParams, currentUser, appliedFilters]);
+  const refreshSummary = useCallback(async (signal) => {
+    const result = await api('/public/surveillance/summary', { signal });
+    if (!signal.aborted) setSummary(result);
+  }, []);
   const refreshStateCoverage = useCallback(async () => {
   setCoverageLoading(true);
   setCoverageError('');
@@ -1207,39 +1173,23 @@ useEffect(() => {
   }
 }, [sourceFilter, refreshStateCoverage]);
 
-  const refreshRecords = useCallback(async () => {
+  const refreshRecords = useCallback(async (signal) => {
     setRecordsLoading(true);
+    try {
+      const params = new URLSearchParams(filterParams);
+      params.set('source', sourceFilter);
+      params.set('page', String(pageIndex));
+      params.set('page_size', '30');
+      const result = await api(`/public/surveillance?${params.toString()}`, { signal });
 
-
-  try {
-    const params = new URLSearchParams(filterParams);
-    params.set('source', sourceFilter);
-    params.set('source', sourceFilter);
-    params.set('page', String(pageIndex));
-    params.set('page_size', '30');
-    console.log('Historical API URL:', `/public/surveillance?${params.toString()}`);
-
-    let result = await api(`/public/surveillance?${params.toString()}`);
-
-    const shouldFallback =
-      currentUser?.role === 'user' &&
-      appliedFilters.state === currentUser.state &&
-      appliedFilters.district === currentUser.district &&
-      Boolean(appliedFilters.district) &&
-      Number(result.total || 0) === 0;
-
-    if (shouldFallback) {
-      params.delete('district');
-
-      result = await api(`/public/surveillance?${params.toString()}`);
+      if (!signal.aborted) {
+        setRecords(result.items || []);
+        setTotalRecords(Number(result.total || 0));
+      }
+    } finally {
+      if (!signal.aborted) setRecordsLoading(false);
     }
-
-    setRecords(result.items || []);
-    setTotalRecords(Number(result.total || 0));
-  } finally {
-    setRecordsLoading(false);
-  }
-}, [filterParams, pageIndex, currentUser, appliedFilters]);
+  }, [filterParams, pageIndex, sourceFilter]);
   const refreshAnomalies = useCallback(async () => {
     const result = await api('/analytics/anomalies');
     setAnomalies(result.items || []);
@@ -1271,36 +1221,19 @@ useEffect(() => {
       setIndiaReportsLoading(false);
     }
   }, []);
-useEffect(() => {
-  if (!profileLoaded || !currentUser) return undefined;
-
-  let alive = true;
-
-  setLoading(true);
-  setError('');
-
-  Promise.all([
-    refreshSummary(),
-    refreshRecords(),
-    refreshAnomalies()
-  ])
-    .catch((err) => {
-      if (alive) setError(err.message || 'Could not connect to the API.');
-    })
-    .finally(() => {
-      if (alive) setLoading(false);
+  useEffect(() => {
+    if (page !== 'history' || !profileLoaded || !currentUser) return undefined;
+    const request = new AbortController();
+    refreshRecords(request.signal).catch((err) => {
+      if (!request.signal.aborted) setError(err.message || 'Could not load surveillance records.');
     });
+    return () => request.abort();
+  }, [page, profileLoaded, currentUser, refreshRecords]);
 
-  return () => {
-    alive = false;
-  };
-}, [
-  profileLoaded,
-  currentUser,
-  refreshSummary,
-  refreshRecords,
-  refreshAnomalies
-]);
+  useEffect(() => {
+    if (!profileLoaded || !currentUser) return;
+    refreshAnomalies().catch((err) => setError(err.message || 'Could not load anomaly results.'));
+  }, [profileLoaded, currentUser, refreshAnomalies]);
 
   useEffect(() => {
     if (page !== 'signals' && page !== 'overview') return undefined;
@@ -1316,24 +1249,32 @@ useEffect(() => {
     return () => window.clearInterval(refreshTimer);
   }, [page, refreshIndiaReports]);
   useEffect(() => {
-  if (page !== 'overview' || !profileLoaded || !currentUser) {
-    return undefined;
-  }
-
-  // Refresh dataset counts when Overview is opened
-  refreshSummary().catch((err) => {
-    console.error('Could not refresh dataset counts:', err);
-  });
-
-  // Continue refreshing every 60 seconds
-  const refreshTimer = window.setInterval(() => {
-    refreshSummary().catch((err) => {
-      console.error('Could not refresh dataset counts:', err);
-    });
-  }, 60 * 1000);
-
-  return () => window.clearInterval(refreshTimer);
-}, [page, profileLoaded, currentUser, refreshSummary]);
+    if (page !== 'overview' || !profileLoaded || !currentUser) return undefined;
+    let request;
+    const refresh = () => {
+      request?.abort();
+      const next = new AbortController();
+      request = next;
+      refreshSummary(next.signal)
+        .catch((err) => {
+          if (!next.signal.aborted) setError(err.message || 'Could not load national surveillance totals.');
+        })
+        .finally(() => {
+          if (!next.signal.aborted) setLoading(false);
+        });
+    };
+    const refreshOnReturn = () => {
+      if (!document.hidden) refresh();
+    };
+    refresh();
+    const timer = window.setInterval(refreshOnReturn, 60_000);
+    document.addEventListener('visibilitychange', refreshOnReturn);
+    return () => {
+      request?.abort();
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshOnReturn);
+    };
+  }, [page, profileLoaded, currentUser, refreshSummary]);
 
   useEffect(() => {
     let stopped = false;
@@ -1364,22 +1305,11 @@ useEffect(() => {
     event.preventDefault(); setPageIndex(1); setAppliedFilters({ ...filters });
   };
   const clearFilters = () => {
-  const empty = {
-    state: currentUser?.role === 'user' ? (currentUser.state || '') : '',
-    district: currentUser?.role === 'user' ? (currentUser.district || '') : '',
-    disease: '',
-    year: '',
+    const empty = { state: '', district: '', disease: '', year: '' };
+    setFilters(empty);
+    setAppliedFilters(empty);
+    setPageIndex(1);
   };
-  console.log('Reset filters:', {
-  currentUser,
-  empty,
-  appliedFilters,
-});
-
-  setFilters(empty);
-  setAppliedFilters(empty);
-  setPageIndex(1);
-};
   const triggerDemo = async () => {
     setWorking(true); setError('');
     try { const result = await api('/analytics/demo-anomaly', { method: 'POST' }); setNotice(`${result.message} ${result.delivered_clients} live client(s) received it.`); }
@@ -1425,12 +1355,13 @@ useEffect(() => {
   }, [csvUrl]);
   const pageCount = Math.max(1, Math.ceil(totalRecords / 30));
   const pageMeta = navItems.find((item) => item.id === page) || navItems[0];
+  const canReviewReports = currentUser?.role === 'admin';
 
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark">SK</div><div><strong>Samraksha Kendra</strong><small>PUBLIC HEALTH INTELLIGENCE</small></div></div>
       <div className="nav-label">WORKSPACE</div>
-      <nav>{navItems.map((item) => <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => setPage(item.id)}><span className="nav-glyph">{item.glyph}</span>{translateNav(uiLanguage, item.id, item.label)}{page === item.id && <span className="nav-indicator" />}</button>)}</nav>
+      <nav>{navItems.filter((item) => !item.adminOnly || canReviewReports).map((item) => <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => setPage(item.id)}><span className="nav-glyph">{item.glyph}</span>{translateNav(uiLanguage, item.id, item.label)}{page === item.id && <span className="nav-indicator" />}</button>)}</nav>
       <div className="sidebar-bottom"><div className={`connection-pill ${wsStatus}`}><span className="status-dot" />{translateText(uiLanguage, wsStatus === 'live' ? 'Live alerts connected' : wsStatus === 'connecting' || wsStatus === 'reconnecting' ? 'Connecting live alerts…' : 'Live alerts offline')}</div><div className="sidebar-note">Aggregate historical data for awareness and research. Not a diagnostic service.</div><div className="footer-brand">SAMRAKSHA KENDRA <span>”¢</span> REVIEW BUILD</div></div>
     </aside>
 
@@ -1509,17 +1440,6 @@ useEffect(() => {
     </div>
   )}
 
-  {locationFallback && (
-    <div className="alert-banner info-banner">
-      <strong>Location coverage notice</strong>
-      <span>
-        No district-specific records are currently available for
-        {` ${currentUser?.district}, ${currentUser?.state}`}.
-        Showing available state-level data instead.
-      </span>
-    </div>
-  )}
-
   {notice && (
     <div className="alert-banner info-banner">
       <strong>Update</strong>
@@ -1534,7 +1454,7 @@ useEffect(() => {
     </div>
   )}
 
-  {loading && (
+  {page === 'overview' && loading && (
     <div className="loading-line">
       <span className="spinner" /> Loading surveillance data…
     </div>
@@ -1545,9 +1465,9 @@ useEffect(() => {
         <div className="section-heading"><div><span className="eyebrow">CURRENT DATASET</span><h2>At a glance</h2></div><span className="muted small">Values reflect records loaded into this installation</span></div>
         <section className="metric-grid">
   <MetricCard
-    label="Surveillance records"
+    label="Official surveillance records"
     value={summary?.total_records}
-    footnote="Official IDSP records"
+    footnote="National total, including promoted NCDC records"
     accent="blue"
     glyph="▤"
   />
@@ -1586,14 +1506,14 @@ useEffect(() => {
   <MetricCard
     label="Official IDSP"
     value={summary?.official_idsp_records}
-    footnote="Official surveillance dataset"
+    footnote="IDSP records outside the promoted NCDC count"
     accent="blue"
     glyph="▤"
   />
   <MetricCard
     label="Approved NCDC"
     value={summary?.approved_ncdc_records}
-    footnote="Reviewed and promoted records"
+    footnote="Promoted into official surveillance"
     accent="teal"
     glyph="✓"
   />
@@ -1621,7 +1541,7 @@ useEffect(() => {
 </section>
         <section className="panel official-live-panel">
           <div className="panel-heading official-live-heading">
-            <div><span className="eyebrow">LIVE OFFICIAL SOURCE UPDATES</span><h3>Latest published outbreak intelligence</h3><p className="muted small">Fetched from WHO and the official NCDC/IDSP weekly report catalogue. These publication feeds are separate from the 246 historical structured surveillance rows.</p></div>
+            <div><span className="eyebrow">LIVE OFFICIAL SOURCE UPDATES</span><h3>Latest published outbreak intelligence</h3><p className="muted small">Fetched from WHO and the official NCDC/IDSP weekly report catalogue. These publication feeds are tracked separately from structured surveillance records.</p></div>
             <button className="button button-outline" disabled={globalFeedLoading || indiaReportsLoading} onClick={async () => { await Promise.allSettled([refreshGlobalSignals(true), refreshIndiaReports(true)]); }}>{globalFeedLoading || indiaReportsLoading ? 'Refreshing sources…' : 'Refresh official sources'}</button>
           </div>
           <div className="official-live-grid">
@@ -1813,9 +1733,9 @@ useEffect(() => {
       </>}
       {page === 'map' && <IndiaMapHotspots />}
 
-      {page === 'staged-data' && <StagedNcdcPreviewPanel />}
+      {canReviewReports && page === 'staged-data' && <StagedNcdcPreviewPanel />}
 
-      {page === 'report-review' && <ReportReviewQueuePanel />}
+      {canReviewReports && page === 'report-review' && <ReportReviewQueuePanel />}
 
 
 
@@ -2163,6 +2083,36 @@ export default function App() {
     window.addEventListener('sk-auth-expired', onExpired);
     return () => window.removeEventListener('sk-auth-expired', onExpired);
   }, []);
+  useEffect(() => {
+    if (!authenticated || !import.meta.env.PROD) return undefined;
+    const entrySelector = 'script[type="module"][src^="/assets/"]';
+    const currentEntry = document.querySelector(entrySelector)?.getAttribute('src');
+    if (!currentEntry) return undefined;
+
+    const request = new AbortController();
+    const checkRelease = async () => {
+      if (document.hidden) return;
+      const releaseUrl = new URL(window.location.href);
+      releaseUrl.searchParams.set('_release', String(Date.now()));
+      try {
+        const response = await fetch(releaseUrl, { cache: 'no-store', signal: request.signal });
+        if (!response.ok) return;
+        const html = new DOMParser().parseFromString(await response.text(), 'text/html');
+        const latestEntry = html.querySelector(entrySelector)?.getAttribute('src');
+        if (!request.signal.aborted && latestEntry && latestEntry !== currentEntry) {
+          window.location.replace(releaseUrl.href);
+        }
+      } catch {
+        // Keep the current workspace available if the release check fails.
+      }
+    };
+    checkRelease();
+    document.addEventListener('visibilitychange', checkRelease);
+    return () => {
+      request.abort();
+      document.removeEventListener('visibilitychange', checkRelease);
+    };
+  }, [authenticated]);
   const handleLogin = (token) => { sessionStorage.setItem('sk_access_token', token); setAuthenticated(true); };
   const handleLogout = () => { sessionStorage.removeItem('sk_access_token'); setAuthenticated(false); };
   return authenticated ? <Dashboard onLogout={handleLogout} /> : <LoginScreen onLogin={handleLogin} />;
