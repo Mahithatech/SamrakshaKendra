@@ -100,6 +100,10 @@
   .surveillance-state:hover { fill: #f0b44d; }
 }
 .surveillance-state:active { fill: #e3a13c; }
+.official-india-map { border-color: transparent; }
+.official-india-map .surveillance-state { outline: none; }
+.official-india-map .surveillance-state:hover,
+.official-india-map .surveillance-state:active { fill: #000; }
 .map-legend { color: #c3ccd8; }
 .map-attribution { color: #8491a1; }
 .map-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }

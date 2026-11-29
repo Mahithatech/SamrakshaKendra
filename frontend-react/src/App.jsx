@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { UI_LANGUAGES, translateNav, translateText } from './i18n.js';
 import { ComposableMap, Geographies, Geography, Marker } from 'react-simple-maps';
 
@@ -168,6 +168,19 @@ function canonicalMapName(value) {
   return MAP_STATE_ALIASES[key] || key;
 }
 
+const OFFICIAL_MAP_STATE_ALIASES = {
+  dadraandnagarhaveli: 'dadraandnagarhavelianddamandiu',
+  damananddiu: 'dadraandnagarhavelianddamandiu',
+  dadraandnagarhavelianddamananddiu: 'dadraandnagarhavelianddamandiu',
+  nctdelhi: 'delhi',
+  nationalcapitalterritoryofdelhi: 'delhi',
+};
+
+function officialMapName(value) {
+  const key = canonicalMapName(value);
+  return OFFICIAL_MAP_STATE_ALIASES[key] || key;
+}
+
 function featureStateName(feature) {
   const properties = feature?.properties || {};
   const preferred = Object.keys(properties).find((key) =>
@@ -203,34 +216,44 @@ function IndiaMapHotspots() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const mapRequest = useRef(null);
+  const official = sourceFilter === 'official';
+  const stateKey = official ? officialMapName : canonicalMapName;
 
   const refresh = useCallback(async () => {
+    mapRequest.current?.abort();
+    const { signal } = (mapRequest.current = new AbortController());
     setRefreshing(true);
     setError('');
     try {
-      const first = await api(`/public/surveillance?page=1&page_size=100&source=${sourceFilter}`);
+      const first = await api(`/public/surveillance?page=1&page_size=100&source=${sourceFilter}`, { signal });
       const pageCount = Math.max(1, Number(first.pages || 1));
       const rest = await Promise.all(Array.from({ length: pageCount - 1 }, (_, index) =>
-        api(`/public/surveillance?page=${index + 2}&page_size=100&source=${sourceFilter}`)
+        api(`/public/surveillance?page=${index + 2}&page_size=100&source=${sourceFilter}`, { signal })
       ));
       const allRecords = [ ...(first.items || []), ...rest.flatMap((result) => result.items || []) ];
-      const periods = allRecords.map((row) => ({
+      const sourceRecords = official ? allRecords.filter((row) => row.is_synthetic !== true) : allRecords;
+      const periods = sourceRecords.map((row) => ({
         year: Number(row.year), week: Number(row.week), end: String(row.reporting_end_date || ''),
       })).filter((row) => Number.isFinite(row.year) && Number.isFinite(row.week));
-      if (!allRecords.length || !periods.length) {
+      if (signal.aborted) return;
+      if (!sourceRecords.length || (!official && !periods.length)) {
         setMapData({ period: 'No reporting period available', rows: [], sourceRows: 0 });
       } else {
         periods.sort((a, b) => (b.year - a.year) || (b.week - a.week) || b.end.localeCompare(a.end));
         const latest = periods[0];
-        const latestKey = `${latest.year}-${latest.week}`;
-        const latestRows = allRecords.filter((row) => `${Number(row.year)}-${Number(row.week)}` === latestKey);
+        const latestKey = latest && `${latest.year}-${latest.week}`;
+        const mapRows = official ? sourceRecords : allRecords.filter((row) =>
+          `${Number(row.year)}-${Number(row.week)}` === latestKey
+        );
         const grouped = new Map();
-        for (const row of latestRows) {
+        for (const row of mapRows) {
           const name = String(row.state || 'Unknown state').trim();
-          const key = canonicalMapName(name);
+          const key = stateKey(name);
           if (!grouped.has(key)) grouped.set(key, {
             state: name, casesSum: 0, casesKnown: 0, deathsSum: 0, deathsKnown: 0,
             records: 0, districts: new Set(), diseases: new Set(), periodEnd: '', sources: new Set(),
+            hasActivity: false,
           });
           const item = grouped.get(key);
           item.records += 1;
@@ -240,9 +263,11 @@ function IndiaMapHotspots() {
           if (row.source_url) item.sources.add(String(row.source_url));
           if (row.cases !== null && row.cases !== undefined && row.cases !== '' && Number.isFinite(Number(row.cases))) {
             item.casesSum += Number(row.cases); item.casesKnown += 1;
+            item.hasActivity ||= Number(row.cases) > 0;
           }
           if (row.deaths !== null && row.deaths !== undefined && row.deaths !== '' && Number.isFinite(Number(row.deaths))) {
             item.deathsSum += Number(row.deaths); item.deathsKnown += 1;
+            item.hasActivity ||= Number(row.deaths) > 0;
           }
         }
         const rows = Array.from(grouped.values()).map((item) => ({
@@ -254,15 +279,15 @@ function IndiaMapHotspots() {
           records: item.records,
           districts: item.districts.size,
           diseases: item.diseases.size,
-          period_end: item.periodEnd || latest.end || null,
+          period_end: item.periodEnd || (!official && latest.end) || null,
           sources: Array.from(item.sources),
+          hasActivity: item.hasActivity,
         })).sort((a, b) => (b.cases || 0) - (a.cases || 0));
         setMapData({
-          period: `Year ${latest.year}, week ${String(latest.week).padStart(2, '0')}`,
-          periodKey: latestKey,
-          periodEnd: latest.end || rows.map((row) => row.period_end).filter(Boolean).sort().at(-1) || null,
+          period: official ? 'All available reporting weeks' : `Year ${latest.year}, week ${String(latest.week).padStart(2, '0')}`,
+          periodEnd: (!official && latest.end) || rows.map((row) => row.period_end).filter(Boolean).sort().at(-1) || null,
           rows,
-          sourceRows: latestRows.length,
+          sourceRows: mapRows.length,
           totalStates: rows.length,
           note: first.data_note || 'Aggregate records only; source coverage may vary.',
         });
@@ -271,42 +296,48 @@ function IndiaMapHotspots() {
         const anomalyEndpoint = sourceFilter === 'synthetic'
         ? '/analytics/anomalies/synthetic'
         : '/analytics/anomalies';
-        const result = await api(anomalyEndpoint);
+        const result = await api(anomalyEndpoint, { signal });
+        if (signal.aborted) return;
         setAnomalies((result.items || []).filter((item) =>
           sourceFilter === 'synthetic'
         ? item.is_synthetic === true
         : !item.is_synthetic && item.type !== 'demo_anomaly'
       ));
       } catch {
-        setAnomalies([]);
+        if (!signal.aborted) setAnomalies([]);
       }
     } catch (err) {
-      setError(err.message || 'Could not load surveillance data for the map.');
+      if (!signal.aborted) setError(err.message || 'Could not load surveillance data for the map.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (!signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [sourceFilter]);
+  }, [sourceFilter, official, stateKey]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    refresh();
+    return () => mapRequest.current?.abort();
+  }, [refresh]);
 
   const stateByKey = useMemo(() => {
     const lookup = new Map();
-    for (const row of mapData?.rows || []) lookup.set(canonicalMapName(row.state), row);
+    for (const row of mapData?.rows || []) lookup.set(stateKey(row.state), row);
     return lookup;
-  }, [mapData]);
+  }, [mapData, stateKey]);
 
-  const hotspotKeys = useMemo(() => new Set(anomalies.map((item) => canonicalMapName(item.state)).filter(Boolean)), [anomalies]);
+  const hotspotKeys = useMemo(() => new Set(anomalies.map((item) => stateKey(item.state)).filter(Boolean)), [anomalies, stateKey]);
   const maxCases = useMemo(() => Math.max(1, ...(mapData?.rows || []).map((row) => Number(row.cases || 0))), [mapData]);
   const mapMarkers = useMemo(() => {
     const candidateNames = new Map();
     for (const row of mapData?.rows || []) {
-      const key = canonicalMapName(row.state);
-      if (key && (Number(row.cases) > 0 || hotspotKeys.has(key))) candidateNames.set(key, row.state);
+      const key = stateKey(row.state);
+      if (key && ((official ? row.hasActivity : Number(row.cases) > 0) || hotspotKeys.has(key))) candidateNames.set(key, row.state);
     }
     for (const item of anomalies) {
-      const key = canonicalMapName(item.state);
-      if (key && item.state) candidateNames.set(key, item.state);
+      const key = stateKey(item.state);
+      if (key && item.state && (!official || stateByKey.has(key))) candidateNames.set(key, item.state);
     }
     return Array.from(candidateNames.entries()).flatMap(([key, state]) => {
       const coordinates = MAP_STATE_COORDINATES[key];
@@ -321,40 +352,46 @@ function IndiaMapHotspots() {
         radius: Math.max(3, Math.min(7.5, 3 + Math.sqrt(ratio) * 4.5 + (flagged ? 1 : 0))),
       }];
     });
-  }, [mapData, anomalies, hotspotKeys, stateByKey, maxCases]);
+  }, [mapData, anomalies, hotspotKeys, stateByKey, maxCases, official, stateKey]);
 
-  const selected = selectedState ? stateByKey.get(canonicalMapName(selectedState)) : null;
+  const selected = selectedState ? stateByKey.get(stateKey(selectedState)) : null;
 
   const fillForState = (row) => row ? '#f4f6f8' : '#d7dde4';
 
   const topHotspots = useMemo(() => {
     const seen = new Set();
     return anomalies.filter((item) => {
-      const key = `${canonicalMapName(item.state)}|${String(item.disease || '').toLowerCase()}|${item.year}|${item.week}`;
+      const key = `${stateKey(item.state)}|${String(item.disease || '').toLowerCase()}|${item.year}|${item.week}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     }).slice(0, 10);
-  }, [anomalies]);
+  }, [anomalies, stateKey]);
 
   return (
     <div className="map-hotspots-page">
       <section className="hero-compact map-hero">
         <div><Badge tone="blue">GEOGRAPHIC SURVEILLANCE</Badge><h2>India map & potential hotspots</h2>
-          <p>State-level view of the latest reporting week found in this installation. Outlined states have historical statistical anomaly candidates; they are not confirmed outbreaks.</p>
+          <p>{official
+            ? 'State-level view of official surveillance across all available reporting weeks. Red markers indicate historical statistical anomaly candidates.'
+            : 'State-level view of the latest reporting week found in this installation. Outlined states have historical statistical anomaly candidates; they are not confirmed outbreaks.'}</p>
         </div><div className="map-hero-mark">⌖</div>
       </section>
       {error && <div className="alert-banner error-banner"><strong>Map data issue</strong><span>{error}</span></div>}
       <section className="panel">
-        <div className="panel-heading map-panel-heading"><div><span className="eyebrow">LATEST AVAILABLE PERIOD</span><h3>{mapData?.period || (loading ? 'Loading reporting period…' : 'No period available')}</h3>
+        <div className="panel-heading map-panel-heading"><div><span className="eyebrow">{official ? 'OFFICIAL REPORTING COVERAGE' : 'LATEST AVAILABLE PERIOD'}</span><h3>{mapData?.period || (loading ? 'Loading reporting period…' : 'No period available')}</h3>
           <p className="muted small">{mapData?.sourceRows || 0} source rows · {mapData?.totalStates || 0} states/UT labels with records{mapData?.periodEnd ? ` · latest end date ${mapData.periodEnd}` : ''}</p>
        </div>
 <div className="map-controls">
   <select
     value={sourceFilter}
     onChange={(event) => {
+      mapRequest.current?.abort();
       setSourceFilter(event.target.value);
       setSelectedState('');
+      setMapData(null);
+      setAnomalies([]);
+      setLoading(true);
     }}
     aria-label="Map data source"
   >
@@ -374,20 +411,20 @@ function IndiaMapHotspots() {
 </p>
         {loading && !mapData ? <div className="loading-line"><span className="spinner" /> Loading geographic data…</div> : (
           <div className="map-layout">
-            <div className="india-map-wrap">
+            <div className={official ? 'india-map-wrap official-india-map' : 'india-map-wrap'}>
               <ComposableMap projection="geoMercator" projectionConfig={{ scale: 850, center: [82, 22] }} width={620} height={620} role="img" aria-label="India state surveillance map">
                 <Geographies geography="/india-states-simplified.geojson">
                   {({ geographies }) => geographies.map((geo) => {
                     const name = featureStateName(geo);
-                    const key = canonicalMapName(name);
+                    const key = stateKey(name);
                     const row = stateByKey.get(key);
                     const flagged = hotspotKeys.has(key);
                     return <Geography
                       key={geo.rsmKey || geo.id || name}
                       geography={geo}
                       className="surveillance-state"
-                      fill={fillForState(row)}
-                      stroke={flagged ? '#c24155' : '#64748b'}
+                      fill={official ? '#000' : fillForState(row)}
+                      stroke={official ? 'none' : flagged ? '#c24155' : '#64748b'}
                       strokeWidth={flagged ? 1.5 : 1}
                       vectorEffect="non-scaling-stroke"
                       onClick={() => setSelectedState(name)}
@@ -411,7 +448,7 @@ function IndiaMapHotspots() {
                       </g>
                       <circle className="hotspot-core" r={marker.radius} />
                       <circle className="hotspot-center" r={Math.max(1.2, marker.radius * 0.32)} />
-                      <title>{`${marker.state}: ${marker.flagged ? 'historical anomaly candidate' : 'reported aggregate activity'}${marker.cases === null ? '' : ` · ${formatNumber(marker.cases)} known reported cases in selected week`}`}</title>
+                      <title>{`${marker.state}: ${marker.flagged ? 'historical anomaly candidate' : 'reported aggregate activity'}${marker.cases === null ? '' : ` · ${formatNumber(marker.cases)} known reported cases ${official ? 'across available weeks' : 'in selected week'}`}`}</title>
                     </g>
                   </Marker>
                 ))}
@@ -423,15 +460,15 @@ function IndiaMapHotspots() {
               <div className="map-selected-card"><span className="eyebrow">SELECTED STATE / UT</span><h3>{selectedState || 'Choose a state on the map'}</h3>
                 {selected ? <>
                   <div className="map-state-metrics"><div><small>Known cases sum</small><strong>{selected.cases == null ? 'Unavailable' : formatNumber(selected.cases)}</strong></div><div><small>Known deaths sum</small><strong>{selected.deaths == null ? 'Unavailable' : formatNumber(selected.deaths)}</strong></div></div>
-                  <div className="map-detail-line"><span>Rows in period</span><strong>{formatNumber(selected.records)}</strong></div>
+                  <div className="map-detail-line"><span>{official ? 'Official records' : 'Rows in period'}</span><strong>{formatNumber(selected.records)}</strong></div>
                   <div className="map-detail-line"><span>District labels</span><strong>{formatNumber(selected.districts)}</strong></div>
                   <div className="map-detail-line"><span>Disease labels</span><strong>{formatNumber(selected.diseases)}</strong></div>
-                  <div className="map-detail-line"><span>Period end date</span><strong>{selected.period_end || 'Unavailable'}</strong></div>
+                  <div className="map-detail-line"><span>{official ? 'Latest report end date' : 'Period end date'}</span><strong>{selected.period_end || 'Unavailable'}</strong></div>
                   <small className="muted">Cases known for {selected.cases_known_records} of {selected.records} rows; deaths known for {selected.deaths_known_records} of {selected.records} rows.</small>
-                </> : <p className="muted small">Select a shaded state to inspect aggregate records for the latest available reporting week.</p>}
+                </> : <p className="muted small">{official ? 'Select a state or hotspot to inspect its official records.' : 'Select a shaded state to inspect aggregate records for the latest available reporting week.'}</p>}
               </div>
               <div className="map-hotspot-list"><div className="map-list-title"><div><span className="eyebrow">STATISTICAL SCREENING</span><h3>Potential hotspots</h3></div><Badge tone={topHotspots.length ? 'warning' : 'neutral'}>{topHotspots.length}</Badge></div>
-                <p className="muted small">Candidates from historical time-series anomaly screening. These may be from an earlier week than the map and require human review.</p>
+                <p className="muted small">{official ? 'Candidates from historical time-series anomaly screening require human review.' : 'Candidates from historical time-series anomaly screening. These may be from an earlier week than the map and require human review.'}</p>
                 {topHotspots.length ? topHotspots.map((item, index) => <button className="map-hotspot-row" key={`${item.state}-${item.disease}-${item.year}-${item.week}-${index}`} onClick={() => setSelectedState(item.state || '')}>
                   <span className="map-hotspot-number">{index + 1}</span><span className="map-hotspot-text"><strong>{item.state || 'Unknown state'}</strong><small>{item.district ? `${item.district} · ` : ''}{item.disease || 'Disease not labelled'} · {item.year || 'Year ?'} W{item.week || '?'}</small></span><span className="map-hotspot-cases">{item.cases == null ? '—' : formatNumber(item.cases)}</span>
                 </button>) : <EmptyState title="No candidates returned" body="No eligible historical anomaly candidate is available from the current API result. This does not prove there is no outbreak." />}
